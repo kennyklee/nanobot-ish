@@ -5,8 +5,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-import anthropic
-
 from nanobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 
 
@@ -29,6 +27,13 @@ class AnthropicSubscriptionProvider(LLMProvider):
 
     def __init__(self, token: str, default_model: str = "claude-opus-4-0-20250514"):
         super().__init__(api_key=None, api_base=None)
+        try:
+            import anthropic
+        except ImportError:
+            raise ImportError(
+                "The 'anthropic' package is required for subscription auth. "
+                "Install it with: pip install anthropic>=0.52.0"
+            )
         self.token = token
         self.default_model = default_model
         self.client = anthropic.AsyncAnthropic(
