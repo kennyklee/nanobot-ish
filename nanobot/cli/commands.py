@@ -177,7 +177,28 @@ def onboard():
     
     # Create default bootstrap files
     _create_workspace_templates(workspace)
-    
+
+    if typer.confirm("Configure Anthropic now?", default=False):
+        from nanobot.providers.anthropic_subscription import is_subscription_token
+
+        choice = typer.prompt(
+            "Anthropic auth (api_key/subscription/skip)", default="skip"
+        ).strip().lower()
+        if choice in {"api_key", "key"}:
+            key = typer.prompt("Paste your Anthropic API key", hide_input=True).strip()
+            if key:
+                config.providers.anthropic.api_key = key
+                save_config(config)
+                console.print("[green]✓[/green] Saved Anthropic API key")
+        elif choice in {"subscription", "setup-token", "setup_token"}:
+            token = typer.prompt("Paste your Claude setup-token", hide_input=True).strip()
+            if not is_subscription_token(token):
+                console.print("[red]Error: token must start with sk-ant-oat.[/red]")
+                raise typer.Exit(1)
+            config.providers.anthropic.api_key = token
+            save_config(config)
+            console.print("[green]✓[/green] Saved Claude setup-token")
+
     console.print(f"\n{__logo__} nanobot is ready!")
     console.print("\nNext steps:")
     console.print("  1. Add your API key to [cyan]~/.nanobot/config.json[/cyan]")
@@ -270,21 +291,142 @@ This file stores important information that should persist across sessions.
 
 
 def _make_provider(config):
-    """Create LiteLLMProvider from config. Exits if no API key found."""
-    from nanobot.providers.litellm_provider import LiteLLMProvider
-    p = config.get_provider()
+    """Create LLM provider from config."""
     model = config.agents.defaults.model
+
+    if model == "claude-code" or config.providers.claude_code.enabled:
+        from nanobot.providers.claude_code_provider import ClaudeCodeProvider
+        cc = config.providers.claude_code
+        return ClaudeCodeProvider(
+            default_model=cc.model,
+            max_turns=cc.max_turns,
+            cwd=str(config.workspace_path),
+        )
+
+    from nanobot.providers.anthropic_subscription import (
+        AnthropicSubscriptionProvider,
+        is_subscription_token,
+    )
+    from nanobot.providers.litellm_provider import LiteLLMProvider
+
+    p = config.get_provider()
     if not (p and p.api_key) and not model.startswith("bedrock/"):
         console.print("[red]Error: No API key configured.[/red]")
         console.print("Set one in ~/.nanobot/config.json under providers section")
         raise typer.Exit(1)
+
+    provider_name = config.get_provider_name()
+    if provider_name == "anthropic" and p and p.api_key:
+        if is_subscription_token(p.api_key):
+            return AnthropicSubscriptionProvider(token=p.api_key, default_model=model)
+
+    api_key = p.api_key if p else None
+    extra_headers = dict(p.extra_headers or {}) if p else {}
+
     return LiteLLMProvider(
-        api_key=p.api_key if p else None,
+        api_key=api_key,
         api_base=config.get_api_base(),
         default_model=model,
-        extra_headers=p.extra_headers if p else None,
-        provider_name=config.get_provider_name(),
+        extra_headers=extra_headers or None,
+        provider_name=provider_name,
     )
+
+
+# ============================================================================
+# Auth Setup
+# ============================================================================
+
+
+@app.command("claude-login")
+def claude_login():
+    """Log in to Claude Code and enable subscription provider."""
+    from nanobot.config.loader import load_config, save_config, get_config_path
+    from nanobot.providers.claude_code_provider import ClaudeCodeProvider
+    import shutil
+    import subprocess
+
+    if not shutil.which("claude"):
+        console.print("[red]Error: claude CLI not found on PATH.[/red]")
+        console.print("Install Claude Code or ensure the CLI is available.")
+        raise typer.Exit(1)
+
+    console.print("Opening Claude Code login...")
+    try:
+        subprocess.run(["claude", "/login"], check=True)
+    except subprocess.CalledProcessError:
+        console.print("[red]Claude login failed.[/red]")
+        raise typer.Exit(1)
+
+    config = load_config()
+    config.providers.claude_code.enabled = True
+    save_config(config)
+
+    config_path = get_config_path()
+    console.print(f"[green]✓[/green] Claude Code enabled in {config_path}")
+    console.print("Testing Claude Code...")
+
+    provider = ClaudeCodeProvider(
+        default_model=config.providers.claude_code.model,
+        max_turns=1,
+        cwd=str(config.workspace_path),
+    )
+
+    async def run_test():
+        return await provider.chat(
+            messages=[{"role": "user", "content": "Hello!"}],
+            max_tokens=8,
+            temperature=0,
+        )
+
+    response = asyncio.run(run_test())
+    if response.finish_reason == "error" or (response.content or "").startswith("Error"):
+        console.print(f"[red]Claude Code test failed:[/red] {response.content}")
+        raise typer.Exit(1)
+
+    console.print("[green]✓[/green] Claude Code is ready.")
+
+
+@app.command("setup-token")
+def setup_token():
+    """Configure Claude subscription setup-token (OAuth)."""
+    from nanobot.config.loader import load_config, save_config, get_config_path
+    from nanobot.providers.anthropic_subscription import (
+        AnthropicSubscriptionProvider,
+        is_subscription_token,
+    )
+
+    config = load_config()
+    token = typer.prompt("Paste your Claude setup-token", hide_input=True).strip()
+
+    if not token:
+        console.print("[red]Error: setup-token cannot be empty.[/red]")
+        raise typer.Exit(1)
+    if not is_subscription_token(token):
+        console.print("[red]Error: token must start with sk-ant-oat.[/red]")
+        raise typer.Exit(1)
+
+    config.providers.anthropic.api_key = token
+    save_config(config)
+
+    config_path = get_config_path()
+    console.print(f"[green]✓[/green] Saved setup-token to {config_path}")
+    console.print("Testing token...")
+
+    provider = AnthropicSubscriptionProvider(token=token)
+
+    async def run_test():
+        return await provider.chat(
+            messages=[{"role": "user", "content": "Hello!"}],
+            max_tokens=8,
+            temperature=0,
+        )
+
+    response = asyncio.run(run_test())
+    if response.finish_reason == "error" or (response.content or "").startswith("Error"):
+        console.print(f"[red]Token test failed:[/red] {response.content}")
+        raise typer.Exit(1)
+
+    console.print("[green]✓[/green] Token works! You can now use Claude with subscription auth.")
 
 
 # ============================================================================
@@ -836,6 +978,10 @@ def status():
         from nanobot.providers.registry import PROVIDERS
 
         console.print(f"Model: {config.agents.defaults.model}")
+        cc = config.providers.claude_code
+        console.print(
+            f"Claude Code: {'[green]✓ enabled[/green]' if cc.enabled else '[dim]disabled[/dim]'}"
+        )
         
         # Check API keys from registry
         for spec in PROVIDERS:
@@ -849,8 +995,13 @@ def status():
                 else:
                     console.print(f"{spec.label}: [dim]not set[/dim]")
             else:
+                from nanobot.providers.anthropic_subscription import is_subscription_token
+
                 has_key = bool(p.api_key)
-                console.print(f"{spec.label}: {'[green]✓[/green]' if has_key else '[dim]not set[/dim]'}")
+                if spec.name == "anthropic" and has_key and is_subscription_token(p.api_key):
+                    console.print(f"{spec.label}: [green]✓ subscription (setup-token)[/green]")
+                else:
+                    console.print(f"{spec.label}: {'[green]✓[/green]' if has_key else '[dim]not set[/dim]'}")
 
 
 if __name__ == "__main__":
